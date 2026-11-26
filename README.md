@@ -21,32 +21,11 @@ A Blender add-on for rigid alignment of scanned archaeological sherds. It suppor
 
 The complete source is in the code panel titled **Sherd Alignment 0.2.0 — Nearby-First ICP**. No ZIP download is required.
 
-### Updating an installed copy
-
-1. Finish any picking or calculation. Accept or restore an active preview.
-2. Save the `.blend` file and keep a backup of the existing add-on file.
-3. Disable **Sherd Alignment** in Blender Preferences.
-4. Copy the complete updated source into the installed `sherd_alignment.py`, replacing its contents.
-5. Restart Blender and enable the add-on.
-6. In a 3D Viewport, press **N** and open **Sherd Align**. The panel title should show **0.2.0**.
-
-For a typical Windows user installation of Blender 4.5, the installed file is located at:
-
-```text
-%APPDATA%\Blender Foundation\Blender\4.5\scripts\addons\sherd_alignment.py
-```
-
-Use the path of your actual installed copy if it differs. Updating an original file elsewhere does not update Blender’s installed copy unless you reinstall it.
-
 ### First installation
 
-Copy the complete source into a plain-text editor and save it as **`sherd_alignment.py`**. In Windows Notepad, choose **All files** when saving so it does not become `.py.txt`.
+Copy the complete source into a plain-text editor and save it as **`sherd_alignment.py`**. 
 
 In Blender, use **Edit → Preferences → Add-ons → menu → Install from Disk**, select the saved Python file, and enable **Sherd Alignment**.
-
-### Temporary test without installation
-
-In Blender’s Scripting workspace, create a new text block, paste the complete source, and click **Run Script**. Run it once per session. Do not run a second copy while the installed add-on is enabled: both copies would try to register the same classes.
 
 The add-on uses Blender’s bundled NumPy. No `pip` installation is needed.
 
