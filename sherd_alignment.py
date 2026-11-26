@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Sherd Alignment 0.2.2 -- save as sherd_alignment.py.
+# Sherd Alignment 0.2.3 -- save as sherd_alignment.py.
 # Blender 4.5+. NumPy is bundled with Blender; no pip installation required.
 # Experimental: numerical tests outside Blender do not establish UI compatibility.
+# 0.2.3: added "Pick landmark pairs" (one mode; the landmark goes to the mesh under the pointer).
 import bpy
 import numpy as np
 import math
@@ -21,13 +22,14 @@ from bpy.props import (PointerProperty, CollectionProperty, FloatVectorProperty,
                        EnumProperty)
 
 bl_info = {
-    'name': 'Sherd Alignment', 'author': 'OpenAI', 'version': (0, 2, 2),
+    'name': 'Sherd Alignment', 'author': 'OpenAI', 'version': (0, 2, 3),
     'blender': (4, 5, 0), 'location': '3D View > Sidebar > Sherd Align',
     'description': 'Rigid landmark, fracture-patch and nearby-surface registration',
     'category': 'Mesh',
 }
 _HANDLES = []
 _RUNNING = set()
+_HOVER = {'co': None, 'role': None}
 _IDENTITY = tuple(float(x) for x in np.eye(4).ravel())
 
 
@@ -526,7 +528,7 @@ def begin_preview(context, base, delta, report, text):
     s.preview_world = tuple(actual.ravel())
     s.preview_source, s.preview_active = s.source, True
     report.update({
-        'schema': 'sherd_alignment_report_2', 'addon_version': '0.2.2',
+        'schema': 'sherd_alignment_report_2', 'addon_version': '0.2.3',
         'timestamp_utc': datetime.now(timezone.utc).isoformat(),
         'blender_version': bpy.app.version_string,
         'source': s.source.name, 'target': s.target.name,
@@ -627,6 +629,168 @@ class SA_OT_pick(bpy.types.Operator):
                 else: self.report({'WARNING'},'No hit on configured mesh; other objects are ignored.')
             return {'RUNNING_MODAL'}
         if event.type in {'MIDDLEMOUSE','MOUSEMOVE','WHEELUPMOUSE','WHEELDOWNMOUSE'} or event.type.startswith('NDOF'):
+            return {'PASS_THROUGH'}
+        return {'RUNNING_MODAL'}
+
+
+def pair_status(source_points, target_points):
+    ns, nt = len(source_points), len(target_points)
+    if ns == nt:
+        return ('Pair %d: click a feature on the moving sherd OR the fixed mesh, then the same '
+                'feature on the other. Backspace undoes; Enter/Esc/RMB finish.' % (ns + 1))
+    if ns > nt:
+        return ('S%d placed: now click the matching point on the FIXED mesh (T%d). Click the '
+                'moving sherd again to move S%d. Backspace undoes.' % (ns, ns, ns))
+    return ('T%d placed: now click the matching point on the MOVING sherd (S%d). Click the '
+            'fixed mesh again to move T%d. Backspace undoes.' % (nt, nt, nt))
+
+
+class SA_OT_pick_pairs(bpy.types.Operator):
+    bl_idname = 'sherd_align.pick_pairs'; bl_label = 'Pick Landmark Pairs'
+    bl_options = {'REGISTER', 'UNDO', 'BLOCKING'}
+    bl_description = ('Place landmark pairs without switching mode. Click a feature on either '
+                      'mesh, then the same feature on the other; the point goes to whichever '
+                      'mesh is under the pointer. Backspace undoes; Enter, Esc or right-click '
+                      'finishes')
+
+    @classmethod
+    def poll(cls, context):
+        return context.area is not None and context.area.type == 'VIEW_3D'
+
+    def invoke(self, context, event):
+        try:
+            s = settings(context); no_preview(s)
+            validate_object(s.source); validate_object(s.target)
+            if s.source == s.target:
+                raise ValueError('Moving and fixed mesh must differ.')
+            if abs(len(s.source_points) - len(s.target_points)) > 1:
+                raise ValueError('S and T landmark counts differ by more than one. '
+                                 'Clear the landmarks or use the single-mesh pick buttons to fix this.')
+            self._items = {}
+            for role, obj in (('SOURCE', s.source), ('TARGET', s.target)):
+                tree = BVHTree.FromPolygons([Vector(v) for v in world_vertices(obj)],
+                                            [list(p.vertices) for p in obj.data.polygons])
+                self._items[role] = (obj, tree, obj.matrix_world.inverted())
+            self._area = context.area
+            self._region = next(r for r in context.area.regions if r.type == 'WINDOW')
+            self._rv3d = context.space_data.region_3d
+            self._history = []; self._hover_role = None; self._closed = False
+        except Exception as e:
+            self.report({'ERROR'}, str(e)); return {'CANCELLED'}
+        context.window.cursor_modal_set('CROSSHAIR')
+        self._refresh(context)
+        _RUNNING.add(self); context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def _refresh(self, context):
+        s = settings(context)
+        text = pair_status(s.source_points, s.target_points)
+        if self._hover_role:
+            text += '  [Pointer is over the %s]' % role_name(self._hover_role)
+        context.workspace.status_text_set(text)
+        self._area.tag_redraw()
+
+    def _inside(self, event):
+        # Inside the viewport window and not over the sidebar, header or other UI regions.
+        x, y = event.mouse_x - self._region.x, event.mouse_y - self._region.y
+        if not (0 <= x < self._region.width and 0 <= y < self._region.height):
+            return False
+        for r in self._area.regions:
+            if (r.type != 'WINDOW' and r.width > 1 and r.height > 1
+                    and r.x <= event.mouse_x < r.x + r.width
+                    and r.y <= event.mouse_y < r.y + r.height):
+                return False
+        return True
+
+    def _ray(self, context, event):
+        x, y = event.mouse_x - self._region.x, event.mouse_y - self._region.y
+        origin = view3d_utils.region_2d_to_origin_3d(self._region, self._rv3d, (x, y))
+        direction = view3d_utils.region_2d_to_vector_3d(self._region, self._rv3d, (x, y))
+        best = None
+        for role, (obj, tree, inverse) in self._items.items():
+            if not obj.visible_get(view_layer=context.view_layer):
+                continue
+            hit, normal, index, distance = tree.ray_cast(origin, direction)
+            if hit is not None and (best is None or distance < best[2]):
+                best = (role, hit, distance)
+        return best
+
+    def _set_hover(self, context, best):
+        _HOVER['co'] = best[1].copy() if best else None
+        _HOVER['role'] = best[0] if best else None
+        if _HOVER['role'] != self._hover_role:
+            self._hover_role = _HOVER['role']; self._refresh(context)
+        else:
+            self._area.tag_redraw()
+
+    def _place(self, context, role, hit):
+        s = settings(context)
+        own = s.source_points if role == 'SOURCE' else s.target_points
+        other = s.target_points if role == 'SOURCE' else s.source_points
+        local = self._items[role][2] @ hit
+        if len(own) > len(other):
+            own[len(own) - 1].co = local      # unpaired point: move it
+        else:
+            own.add().co = local              # starts a new pair or completes one
+            self._history.append(role)
+        self._refresh(context)
+
+    def _undo(self, context):
+        s = settings(context)
+        cols = {'SOURCE': s.source_points, 'TARGET': s.target_points}
+        if self._history:
+            roles = [self._history.pop()]
+        elif len(cols['SOURCE']) > len(cols['TARGET']):
+            roles = ['SOURCE']
+        elif len(cols['TARGET']) > len(cols['SOURCE']):
+            roles = ['TARGET']
+        else:
+            roles = ['SOURCE', 'TARGET']      # nothing from this session: remove last pair
+        for role in roles:
+            if len(cols[role]):
+                cols[role].remove(len(cols[role]) - 1)
+        self._refresh(context)
+
+    def cleanup(self, context):
+        if self._closed: return
+        self._closed = True; _RUNNING.discard(self)
+        _HOVER['co'] = None; _HOVER['role'] = None
+        context.window.cursor_modal_restore(); context.workspace.status_text_set(None)
+        self._area.tag_redraw()
+
+    def cancel(self, context):
+        self.cleanup(context)
+
+    def modal(self, context, event):
+        if event.type in {'ESC', 'RIGHTMOUSE', 'RET', 'NUMPAD_ENTER'} and event.value == 'PRESS':
+            s = settings(context)
+            ns, nt = len(s.source_points), len(s.target_points)
+            self.cleanup(context)
+            if ns != nt:
+                self.report({'WARNING'}, 'Unpaired landmark left (S: %d, T: %d). Complete the pair '
+                            'or press the pick button and Backspace before previewing.' % (ns, nt))
+            else:
+                self.report({'INFO'}, '%d landmark pairs placed.' % ns)
+            return {'FINISHED'}
+        if event.type == 'MOUSEMOVE':
+            self._set_hover(context, self._ray(context, event) if self._inside(event) else None)
+            return {'PASS_THROUGH'}
+        if event.type == 'BACK_SPACE' and event.value == 'PRESS':
+            self._undo(context); return {'RUNNING_MODAL'}
+        if event.type == 'LEFTMOUSE':
+            if event.alt or not self._inside(event):
+                return {'PASS_THROUGH'}
+            if event.value == 'PRESS':
+                best = self._ray(context, event)
+                if best is None:
+                    self.report({'WARNING'}, 'No hit on the moving sherd or the fixed mesh.')
+                else:
+                    self._place(context, best[0], best[1])
+            return {'RUNNING_MODAL'}
+        if (event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'WHEELINMOUSE',
+                           'WHEELOUTMOUSE', 'TRACKPADPAN', 'TRACKPADZOOM'}
+                or event.type.startswith('NDOF')
+                or (event.type.startswith('NUMPAD_') and event.type != 'NUMPAD_ENTER')):
             return {'PASS_THROUGH'}
         return {'RUNNING_MODAL'}
 
@@ -840,8 +1004,21 @@ def draw_labels():
             if screen is not None: blf.position(0,screen.x+9,screen.y+4,0); blf.draw(0,'%s%d'%(prefix,i+1))
 
 
+def draw_hover():
+    co, role = _HOVER['co'], _HOVER['role']
+    if co is None: return
+    color = (1, .45, .08, 1) if role == 'SOURCE' else (.05, .8, 1, 1)
+    shader = gpu.shader.from_builtin('UNIFORM_COLOR')
+    gpu.state.depth_test_set('NONE'); gpu.state.point_size_set(14)
+    try:
+        batch = batch_for_shader(shader, 'POINTS', {'pos': [co]})
+        shader.bind(); shader.uniform_float('color', color); batch.draw(shader)
+    finally:
+        gpu.state.point_size_set(1)
+
+
 class SA_PT_panel(bpy.types.Panel):
-    bl_label='Sherd Alignment 0.2.2'; bl_idname='SA_PT_panel'
+    bl_label='Sherd Alignment 0.2.3'; bl_idname='SA_PT_panel'
     bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Sherd Align'
     def draw(self,context):
         l=self.layout; s=settings(context); l.label(text='Rotation + translation only',icon='LOCKED')
@@ -855,6 +1032,8 @@ class SA_PT_panel(bpy.types.Panel):
             if s.icp_mode=='MANUAL':
                 faces=s.source_faces if role=='SOURCE' else s.target_faces
                 b.operator('sherd_align.capture',text='Capture fracture faces (%d)'%len(faces)).role=role
+        setup.operator('sherd_align.pick_pairs', icon='SNAP_VERTEX',
+                       text='Pick landmark pairs (S%d / T%d)' % (len(s.source_points), len(s.target_points)))
         setup.label(text='S1 matches T1, S2 matches T2, etc.')
         setup.operator('sherd_align.landmark_preview',icon='ORIENTATION_GLOBAL')
         setup.label(text='2. Refine with ICP (fine alignment)')
@@ -882,7 +1061,7 @@ class SA_PT_panel(bpy.types.Panel):
         l.label(text='Work on copies. No collision checking.')
 
 
-_CLASSES=(SA_Point,SA_Face,SA_Settings,SA_OT_assign,SA_OT_pick,SA_OT_clear,
+_CLASSES=(SA_Point,SA_Face,SA_Settings,SA_OT_assign,SA_OT_pick,SA_OT_pick_pairs,SA_OT_clear,
           SA_OT_capture,SA_OT_landmarks,SA_OT_icp,SA_OT_preview,SA_OT_export,SA_PT_panel)
 
 
@@ -891,6 +1070,7 @@ def register():
     bpy.types.Scene.sherd_alignment=PointerProperty(type=SA_Settings)
     _HANDLES.append(bpy.types.SpaceView3D.draw_handler_add(draw_points,(),'WINDOW','POST_VIEW'))
     _HANDLES.append(bpy.types.SpaceView3D.draw_handler_add(draw_labels,(),'WINDOW','POST_PIXEL'))
+    _HANDLES.append(bpy.types.SpaceView3D.draw_handler_add(draw_hover,(),'WINDOW','POST_VIEW'))
 
 
 def unregister():
